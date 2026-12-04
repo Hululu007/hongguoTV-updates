@@ -15,7 +15,7 @@ android {
         minSdk = 21
         targetSdk = 36
         versionCode = System.getenv("HONGGUOTV_VERSION_CODE")?.toInt() ?: 12
-        versionName = System.getenv("HONGGUOTV_VERSION_NAME") ?: "0.37.1"
+        versionName = System.getenv("HONGGUOTV_VERSION_NAME") ?: "0.37.2"
         // 桌面名称：app_name 迁到资源文件（res/values/strings.xml + values-zh-rTW 繁体变体），
         // vc2test 验证包名在 src/vc2/res/values/strings.xml 覆盖为「红果TV·融合」防点错图标。
         // 原先 gradle resValue 无法按系统语言出繁体（用户反馈：繁中地区希望显示「紅果TV」）。
@@ -30,6 +30,11 @@ android {
                 java.srcDirs("src/vc2/kotlin")
                 jniLibs.srcDir("src/vc2/jniLibs")
             }
+            // 桌面名「红果TV·融合」的覆盖在 src/vc2/res。**必须挂到 buildType 源集**：
+            // 挂在 main 里会和 main 的 app_name 撞成 Duplicate resources（2026-12-03 实踩），
+            // 只有 buildType 的优先级高于 main，才能按语言覆盖。
+            getByName("debug").res.srcDirs("src/vc2/res")
+            getByName("release").res.srcDirs("src/vc2/res")
         }
     }
     signingConfigs {

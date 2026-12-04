@@ -25,7 +25,22 @@ import javax.crypto.spec.SecretKeySpec
 /** Credentials stay in an Android Keystore encrypted partition, outside library exports. */
 private class AccountStore(context: Context) {
     private val prefs = context.getSharedPreferences("cloud_account_secure", Context.MODE_PRIVATE)
+    /**
+     * 登录平面设备身份（境外号发码用，2026-12-01）。独立文件：退出登录不清，
+     * 否则每次登录都要重新注册设备，反而更容易被平台判异常。不进备份（设备绑定信息）。
+     */
+    private val devicePrefs = context.getSharedPreferences("passport_device", Context.MODE_PRIVATE)
     private val alias = "hongguotv.cloud.account.v1"
+
+    /** 已注册的境外登录设备；没有或解析失败返回 null，由 PhoneLogin 现场注册。 */
+    fun readPassportDevice(): PassportSession? =
+        devicePrefs.getString("session", null)
+            ?.let { runCatching { PassportClient.fromJson(it) }.getOrNull() }
+            ?.takeIf { it.registered }
+
+    fun savePassportDevice(session: PassportSession) {
+        devicePrefs.edit().putString("session", PassportClient.encodeJson(session)).apply()
+    }
 
     private fun key(): SecretKey {
         // Android 5.x 的 Keystore 不提供 AES 密钥，退回应用私有的随机密钥，加解密格式与新版一致
@@ -333,13 +348,13 @@ class AccountManager(private val context: Context, private val library: Library)
      * 上游协议要求写完书架后回读确认，回读结果直接作为新的云端缓存；
      * 全程不写本机收藏，回调 onDone(上传, 跳过, 失败)。
      */
-    fun syncFavoritesToCloud(onDone: (pushed: Int, skipped: Int, failed: Int) -> Unit) {
-        val account = credentials ?: run { toast("未登录"); return }
-        if (closed || busy) { toast("账号操作进行中，请稍候"); return }
-        if (!signedIn) { toast("请先登录红果账号"); return }
-        if (!library.isLoaded) { toast("收藏还在加载，请稍候再试"); return }
+    fun syncFavoritesToCloud(quiet: Boolean = false, onDone: (pushed: Int, skipped: Int, failed: Int) -> Unit) {
+        val account = credentials ?: run { if (!quiet) toast("未登录"); return }
+        if (closed || busy) { if (!quiet) toast("账号操作进行中，请稍候"); return }
+        if (!signedIn) { if (!quiet) toast("请先登录红果账号"); return }
+        if (!library.isLoaded) { if (!quiet) toast("收藏还在加载，请稍候再试"); return }
         busy = true
-        status = "正在把本机收藏同步到云端…"
+        if (!quiet) status = "正在把本机收藏同步到云端…"
         // 手动同步期间不触发 onAccountChanged，避免 showCatalog 重建页面打断按钮
         val token = generation
         worker.execute {
@@ -365,8 +380,10 @@ class AccountManager(private val context: Context, private val library: Library)
                     favoritesLoaded = true
                     reconcileCloudFavorites(rows)
                 }
-                status = if (failed > 0) L10n.trFmt("收藏同步完成：上传 {0} 部，失败 {1} 部", pushed, failed)
-                else L10n.trFmt("收藏同步完成：上传 {0} 部，跳过 {1} 部", pushed, skipped)
+                if (!quiet) {
+                    status = if (failed > 0) L10n.trFmt("收藏同步完成：上传 {0} 部，失败 {1} 部", pushed, failed)
+                    else L10n.trFmt("收藏同步完成：上传 {0} 部，跳过 {1} 部", pushed, skipped)
+                }
                 onDone(pushed, skipped, failed)
             }
         }
@@ -377,25 +394,25 @@ class AccountManager(private val context: Context, private val library: Library)
      * 云端已有同剧且云端更新时间不旧于本机的跳过（云端为准，不覆盖）；
      * 全程不写本机记录，完成后刷新云端缓存并在主线程回调 onDone(上传, 跳过, 失败)。
      */
-    fun syncLocalToCloud(onDone: (pushed: Int, skipped: Int, failed: Int) -> Unit) {
-        val account = credentials ?: run { toast("未登录"); Log.i("HongguoTV","syncLocalToCloud: no account"); return }
+    fun syncLocalToCloud(quiet: Boolean = false, onDone: (pushed: Int, skipped: Int, failed: Int) -> Unit) {
+        val account = credentials ?: run { if (!quiet) toast("未登录"); Log.i("HongguoTV","syncLocalToCloud: no account"); return }
         if (closed || busy) {
-            toast("账号操作进行中，请稍候")
+            if (!quiet) toast("账号操作进行中，请稍候")
             Log.i("HongguoTV","syncLocalToCloud: busy/closed")
             return
         }
         if (!signedIn) {
-            toast("请先登录红果账号")
+            if (!quiet) toast("请先登录红果账号")
             Log.i("HongguoTV","syncLocalToCloud: not signedIn")
             return
         }
         if (!library.isLoaded) {
-            toast("观看记录还在加载，请稍候再试")
+            if (!quiet) toast("观看记录还在加载，请稍候再试")
             Log.i("HongguoTV","syncLocalToCloud: library not loaded")
             return
         }
         busy = true
-        status = "正在把本机记录同步到云端…"
+        if (!quiet) status = "正在把本机记录同步到云端…"
         Log.i("HongguoTV", "syncLocalToCloud started")
         // 手动同步期间不触发 onAccountChanged，避免 showCatalog 重建页面打断按钮
         val token = generation
@@ -439,13 +456,47 @@ class AccountManager(private val context: Context, private val library: Library)
                     uploaded.forEach { merged[it.series.id] = it }
                     cloudHistory = merged.values.sortedByDescending { it.updatedAt }
                 }
-                status = if (failed > 0) L10n.trFmt("同步完成：上传 {0} 部，失败 {1} 部", pushed, failed)
-                else L10n.trFmt("同步完成：上传 {0} 部，跳过 {1} 部", pushed, skipped)
+                if (!quiet) {
+                    status = if (failed > 0) L10n.trFmt("同步完成：上传 {0} 部，失败 {1} 部", pushed, failed)
+                    else L10n.trFmt("同步完成：上传 {0} 部，跳过 {1} 部", pushed, skipped)
+                }
                 // 手动同步完成只回传计数给调用方弹 Toast/Dialog，不触发 onAccountChanged 重建页面
-                Log.i("HongguoTV", "syncLocalToCloud invoking onDone($pushed,$skipped,$failed)")
+                Log.i("HongguoTV", "syncLocalToCloud invoking onDone($pushed,$skipped,$failed) quiet=$quiet")
                 onDone(pushed, skipped, failed)
             }
         }
+    }
+
+    /** 自动同步的节流指纹：本机记录/收藏没变化就不再上传（2026-12-04）。 */
+    private var autoSyncSig = ""
+
+    /**
+     * 自动同步一次：由 MainActivity 的前台定时器在「开了自动同步 + 已登录 + 列表页空闲」时调用。
+     * 先传观看记录、完成后补收藏；全程静默（不弹 toast、不改设置行状态）。
+     * 返回 true 表示这次真的发起了同步，调用方据此更新间隔起点。
+     */
+    fun autoSync(): Boolean {
+        // 云端记录还没拉过就先不动：否则会把本机全部记录当作「云端没有」重复上传一遍
+        if (closed || busy || !signedIn || !library.isLoaded || !historyLoaded) return false
+        val sig = autoSyncSignature()
+        if (sig == autoSyncSig) return false
+        autoSyncSig = sig
+        Log.i("HongguoTV", "autoSync start sig=$sig")
+        syncLocalToCloud(quiet = true) { _, _, failed ->
+            syncFavoritesToCloud(quiet = true) { _, _, favoriteFailed ->
+                // 失败不记账，下一轮重试；成功则保持指纹，等本机再变化才传
+                if (failed > 0 || favoriteFailed > 0) autoSyncSig = ""
+            }
+        }
+        return true
+    }
+
+    /** 变化指纹：最新进度时间 + 记录条数 + 收藏内容哈希。计算都在内存里，不打接口。 */
+    private fun autoSyncSignature(): String {
+        val rows = runCatching { library.state().history() }.getOrDefault(emptyList())
+        val newest = rows.maxOfOrNull { it.updatedAt } ?: 0L
+        val favoriteHash = runCatching { library.favorites().hashCode() }.getOrDefault(0)
+        return "$newest/${rows.size}/$favoriteHash"
     }
 
     fun showLoginDialog(activity: android.app.Activity) {
@@ -653,7 +704,8 @@ class AccountManager(private val context: Context, private val library: Library)
      */
     private fun phoneLogin(activity: android.app.Activity) {
         phoneNumberField(activity) { raw ->
-            val login = PhoneLogin(http)
+            // 境外号会用到登录平面设备身份（大陆号不用），注册一次后长期复用。
+            val login = PhoneLogin(http, store.readPassportDevice()) { store.savePassportDevice(it) }
             task(
                 { login.send(raw) },
                 { sent -> phoneCode(activity, login, sent.maskedMobile) },
