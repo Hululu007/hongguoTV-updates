@@ -393,6 +393,12 @@ class MainActivity: Activity() {
     private var detailEnriching=false
     /** 补齐请求的最近一次发起时间：失败后别每秒重试（片尾检查每秒都会走）。 */
     private var detailEnrichAt=0L
+    /** 已经为哪部剧补过「完整详情」（detailFeed 缺同名季/相关推荐时用），避免每次重绘都重发请求。 */
+    private var detailFullTriedFor=""
+    /** 完整详情缓存：detailFeed 补齐后的对象按剧存，反复进出详情不再重复请求。 */
+    private val fullDetailCache=java.util.Collections.synchronizedMap(object: LinkedHashMap<String,Detail>(8,0.75f,true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String,Detail>?) = size>20
+    })
     /** 正在等「同名季」回来做连播判断：补齐完成后必须回来重新判一次，不能只挂着不管。 */
     private var seasonCheckPending=false
     /** 已经为哪一集的预取做过 warm，避免每秒重复触发。 */
@@ -1415,12 +1421,17 @@ class MainActivity: Activity() {
         // 右上工具与首页内容类型一起，等类型按钮挂完后再按 类型 → 留白 → 工具 的顺序追加
         // 索引语义：0=首页 1=搜索 2=排行榜 3=收藏 4=历史 5=设置 6=片源 7=本地库
         nav.addAll(listOf(homeButton,areaButtons[0],areaButtons[1],areaButtons[4],areaButtons[4],settingsTool,areaButtons[3],areaButtons[2]))
-        listOf(homeButton,areaButtons[0],areaButtons[1],areaButtons[2],areaButtons[3],areaButtons[4],quickTool,remoteTool,settingsTool).let { chain ->
-            chain.forEachIndexed { index,item ->
-                item.nextFocusLeftId=chain.getOrNull(index-1)?.id ?: item.id
-                item.nextFocusRightId=chain.getOrNull(index+1)?.id ?: item.id
-                item.nextFocusUpId=item.id
-            }
+        // 顶栏左右焦点链只连「看得见」的项：隐藏的模块（本地库/片源）仍然占着链上的位置，
+        // 一旦 nextFocusRight 指向 GONE 的视图，焦点搜索会直接返回 null——遥控往右就卡在
+        // 排行榜，我的/快传/遥控/设置 全都够不到（issue #54，小米电视安卓6 反馈）。
+        // 同时给自造按钮补 id：button() 不分配 id，id=-1 等于没接上链。
+        val topChain=listOf(homeButton,areaButtons[0],areaButtons[1],areaButtons[2],areaButtons[3],areaButtons[4],quickTool,remoteTool,settingsTool)
+            .onEach { if(it.id==View.NO_ID) it.id=View.generateViewId() }
+            .filter { it.visibility==View.VISIBLE }
+        topChain.forEachIndexed { index,item ->
+            item.nextFocusLeftId=topChain.getOrNull(index-1)?.id ?: item.id
+            item.nextFocusRightId=topChain.getOrNull(index+1)?.id ?: item.id
+            item.nextFocusUpId=item.id
         }
         container.addView(top)
         container.addView(View(this).apply { setBackgroundColor(TvStyle.outline) },lp(-1,dp(1)).apply { bottomMargin=dp(6) })
@@ -2028,7 +2039,7 @@ class MainActivity: Activity() {
             if(focusType) typeButtons[library.contentType]?.requestFocus() else if(focusFilter && favoriteFilterButtons.isNotEmpty()) favoriteFilterButtons[favoriteFilterFocus.coerceIn(0,favoriteFilterButtons.size-1)].requestFocus() else if(collectionBack!=null && !focusNav) collectionBack?.requestFocus() else nav[tab].requestFocus()
             return
         }
-        val adapter=CatalogAdapter(displayed,cols)
+        val adapter=CatalogAdapter(displayed,cols,localCatalog())
         if(historyMore) { adapter.morePos=localCount+(if(localCount>0) 1 else 0); adapter.moreTotal=localTotal }
         if(cloudRows.isNotEmpty()) {
             adapter.cloudRows=cloudRows
@@ -2098,6 +2109,21 @@ class MainActivity: Activity() {
             else -> FOOTER_END
         }
         body.addView(recycler,lp(-1,0).apply { weight=1f })
+        if(localCatalog()) {
+            // 我的-最近观看/收藏：容器只剩一行卡的高度时，按剩余高度反算海报上限，
+            // 保证「海报 + 两行标题 + 进度行」整块放得下（issue #50 第 4 条）。
+            recycler.post {
+                val h=recycler.height
+                if(h>0 && adapter.posterCap==Int.MAX_VALUE) {
+                    val probe=text("测\n测",14f).apply { includeFontPadding=true; maxLines=2; setPadding(dp(3),dp(7),dp(3),0) }
+                    probe.measure(View.MeasureSpec.makeMeasureSpec(0,View.MeasureSpec.UNSPECIFIED),View.MeasureSpec.makeMeasureSpec(0,View.MeasureSpec.UNSPECIFIED))
+                    // 叠加版式下进度行在海报里，不再占卡片高度，预留里要把它去掉
+                    val reserved=probe.measuredHeight+(if(adapter.overlayBadge) 0 else dp(19))+dp(4+9+10)
+                    val cap=h-reserved
+                    if(cap>=dp(110)) { adapter.posterCap=cap; adapter.notifyDataSetChanged() }
+                }
+            }
+        }
         nav.forEach {
             it.nextFocusDownId=segmentFirst?.id ?: when {
                 tab==2 -> (when { newRelease -> newReleaseBack ?: newReleaseWindowButton ?: rankRefresh; aiCatalog -> aiBack ?: aiGenreButton ?: rankRefresh; else -> newReleaseEntry ?: aiEntry ?: rankSwitch ?: rankRefresh })?.id ?: recycler.id
@@ -2394,7 +2420,13 @@ class MainActivity: Activity() {
     private inner class CardHolder(val card: LinearLayout,val artwork: FrameLayout,val image: ImageView,val rank: TextView,val title: TextView,val badge: TextView,val updateTag: TextView): RecyclerView.ViewHolder(card) {
         var boundId=""
     }
-    private inner class CatalogAdapter(val displayed: MutableList<Series>,val cols: Int): RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+    private inner class CatalogAdapter(val displayed: MutableList<Series>,val cols: Int,
+                                       /** 我的-最近观看/收藏：进度行叠在海报底部，不占卡片高度（issue #50 第 4 条）。 */
+                                       val overlayBadge: Boolean=false): RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+        /** 海报高度上限：由页面「剩余可用高度」反算，保证海报+两行标题+进度行一定放得下。
+         *  4K/大字号的电视上，顶部有「正在看」大卡时，只剩一行卡的空间，原来按列宽算出来的海报
+         *  会把底部进度行顶出容器（issue #50 第 4 条）。 */
+        var posterCap=Int.MAX_VALUE
         var footer=FOOTER_NONE
         /** 分节标题：key 为 adapter 位置；仅最近观看页的本机/云端双区使用，其余页面为空。 */
         var headers: Map<Int,String> = emptyMap()
@@ -2476,7 +2508,10 @@ class MainActivity: Activity() {
             val artwork=object: FrameLayout(this@MainActivity) {
                 override fun onMeasure(widthMeasureSpec: Int,heightMeasureSpec: Int) {
                     val w=MeasureSpec.getSize(widthMeasureSpec)
-                    super.onMeasure(widthMeasureSpec,MeasureSpec.makeMeasureSpec((w/TvStyle.POSTER_ASPECT).toInt(),MeasureSpec.EXACTLY))
+                    // 列宽算出的海报高度若放不下（容器矮、只有一个屏的卡），按上限压矮，别让进度行被切
+                    val want=(w/TvStyle.POSTER_ASPECT).toInt()
+                    val h=if(posterCap==Int.MAX_VALUE) want else minOf(want,posterCap)
+                    super.onMeasure(widthMeasureSpec,MeasureSpec.makeMeasureSpec(h,MeasureSpec.EXACTLY))
                 }
             }
             val image=ImageView(this@MainActivity).apply { scaleType=ImageView.ScaleType.CENTER_CROP; importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO }
@@ -2490,10 +2525,16 @@ class MainActivity: Activity() {
             val title=text("测\n测",14f).apply { gravity=Gravity.TOP; includeFontPadding=true; maxLines=2; ellipsize=TextUtils.TruncateAt.END; setPadding(dp(3),dp(7),dp(3),0) }
             title.measure(View.MeasureSpec.makeMeasureSpec(0,View.MeasureSpec.UNSPECIFIED),View.MeasureSpec.makeMeasureSpec(0,View.MeasureSpec.UNSPECIFIED))
             val titleHeight=title.measuredHeight
-            val badge=text("",12f).apply { maxLines=1; minLines=1; minHeight=dp(19); ellipsize=TextUtils.TruncateAt.END; setPadding(dp(3),0,0,0) }
+            // 本地页（最近观看/收藏）：进度行叠在海报底部——容器高度不够时也不会被切掉；
+            // 其他页保持原来「海报 + 标题 + 底部一行」的版式。
+            val badge=if(overlayBadge) text("",12f,white).apply {
+                maxLines=1; ellipsize=TextUtils.TruncateAt.END
+                setPadding(dp(8),dp(3),dp(8),dp(4))
+                background=android.graphics.drawable.GradientDrawable().apply { setColor(Color.argb(170,0,0,0)) }
+            } else text("",12f).apply { maxLines=1; minLines=1; minHeight=dp(19); ellipsize=TextUtils.TruncateAt.END; setPadding(dp(3),0,0,0) }
             card.addView(artwork,lp(-1,-2))
             card.addView(title,lp(-1,titleHeight))
-            card.addView(badge,lp(-1,-2))
+            if(overlayBadge) artwork.addView(badge,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM)) else card.addView(badge,lp(-1,-2))
             card.layoutParams=RecyclerView.LayoutParams(-1,-2).apply { rightMargin=dp(14); bottomMargin=dp(10) }
             return CardHolder(card,artwork,image,rank,title,badge,updateTag)
         }
@@ -2587,7 +2628,7 @@ class MainActivity: Activity() {
             // 收藏管理模式：角标前缀 ✓ 表示已勾选，确认键只切换勾选不进详情
             val managePicked=tab==3 && favoriteManage && item.id in favoriteSelected
             holder.badge.text=if(cloudRow!=null) "第 ${cloudRow.episodeIndex+1} 集 · ${formatTime(cloudRow.position)} · 云端" else if(cloudFav!=null) (cloudFavResumeLabel?.let { "$it · " } ?: "")+(if(cloudFavUpdate!=null) "更新至 ${cloudFavUpdate.total} 集" else "尚未检查更新")+if(cloudFavSuffix.isEmpty()) "" else " · $cloudFavSuffix" else if(tab==3) (if(favoriteManage && managePicked) "✓ " else "")+library.favoriteLabel(item.id) else if(ranked) rankPosition?.heat?.ifBlank { "热度暂无" } ?: "热度暂无" else if(progress!=null) if(library.watched(item.id)) "整剧已看完" else "第 ${progress.episodeIndex+1} 集 · ${formatTime(progress.position)}" else item.badge
-            holder.badge.setTextColor(if(managePicked) gold else if(ranked || tab==3) accent else muted)
+            holder.badge.setTextColor(if(overlayBadge) white else if(managePicked) gold else if(ranked || tab==3) accent else muted)
             // 只登记本机收藏卡的角标：同剧在云端区再出现一次时不能登记（favoriteBadges 按 id 存、
             // 后绑定的会覆盖前一个，刷新本机 label 会把文字写进云端卡的角标）
             if(tab==3 && !favoriteManage && cloudFav==null) favoriteBadges[item.id]=holder.badge
@@ -4739,6 +4780,26 @@ class MainActivity: Activity() {
     /** focusPager：翻页后焦点留在翻页按钮上（-1=‹，1=›），0=按 focusEpisode 决定，见函数末尾。 */
     private fun showDetail(focusEpisode: Boolean, focusPager: Int = 0) {
         invalidatePage(); releaseCatalogViews(); screen="detail"; val data=detail ?: return showCatalog()
+        // 自由刷剧/续播进详情用的是 detailFeed（只有剧集列表，没有同名季与相关推荐），
+        // 这里补一次完整详情再重绘，让「系列剧 / 相关推荐」和正常打开的详情页一致
+        // （用户 2026-12-09：长按确认进来的详情少了这两块）。
+        if(data.related.isEmpty() && data.sameName.isEmpty()) {
+            val cachedFull=fullDetailCache[data.series.id]
+            when {
+                // 之前补过：直接用缓存重绘（返回键再长按进来走的是 detailFeed，detail 会被换回轻量对象）
+                cachedFull!=null && cachedFull!==data -> { detail=cachedFull; if(screen=="detail") showDetail(focusEpisode,focusPager) }
+                cachedFull==null && detailFullTriedFor!=data.series.id -> {
+                    detailFullTriedFor=data.series.id
+                    work({ repository.detail(data.series.id) }, { full ->
+                        fullDetailCache[data.series.id]=full
+                        if(full.series.id==detail?.series?.id) {
+                            detail=full
+                            if(screen=="detail") showDetail(focusEpisode,focusPager)
+                        }
+                    }, { })
+                }
+            }
+        }
         val body=base("剧集详情")
         val scroll=ScrollView(this).apply { isVerticalScrollBarEnabled=false }; val content=column(); scroll.addView(content); body.addView(scroll,lp(-1,0).apply { weight=1f })
         val hero=row(); hero.gravity=Gravity.TOP; hero.setPadding(0,dp(12),0,dp(12))
@@ -5021,11 +5082,21 @@ class MainActivity: Activity() {
         muteUntilFirstFrame()
         // 过渡层盖在 HUD 之上会把它压成半透明（自由刷剧点上一集时最明显），直接收掉
         if(::controls.isInitialized && ::hud.isInitialized) hidePlaybackOverlay()
+        // 已经挂着这一层时复用，但两种版式不能混：旧层是「无剧名」的小圈，这次要带剧名，
+        // 就地把块换成带剧名的（截图沿用旧层的，重建也不会闪）。以前只改小字，标题进不去，
+        // 于是同一个入口出现「有剧名」和「只有一行字」两种样子（用户 2026-12-09 截图反馈）。
+        var keptShot=shot
         freezeLayer?.let { layer ->
-            freezeTip?.text=tip
-            if(heading!=null) freezeHeading?.text=heading
-            if(shot!=null) (layer.getChildAt(0) as? ImageView)?.let { it.setImageBitmap(shot); it.visibility=View.VISIBLE }
-            return
+            if(heading!=null && freezeHeading==null) {
+                keptShot=keptShot ?: ((layer.getChildAt(0) as? ImageView)?.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap
+                overlay.removeView(layer)
+                freezeLayer=null; freezeTip=null; freezeHeading=null
+            } else {
+                freezeTip?.text=tip
+                if(heading!=null) freezeHeading?.text=heading
+                if(shot!=null) (layer.getChildAt(0) as? ImageView)?.let { it.setImageBitmap(shot); it.visibility=View.VISIBLE }
+                return
+            }
         }
         // 过渡层挂起期间关掉 ExoPlayer 自带的缓冲圈（issue #35.1）：新集 prepare 缓冲时
         // PlayerView 的默认大圈会和过渡层的 38dp 小圈叠着转，「两个转圈一大一小」。
@@ -5045,8 +5116,8 @@ class MainActivity: Activity() {
         // 图位一直在（没有截图时 GONE）：抓帧是后到的，回调里再补图就不用重建这一层。
         layer.addView(ImageView(this).apply {
             scaleType=ImageView.ScaleType.FIT_CENTER
-            visibility=if(shot!=null) View.VISIBLE else View.GONE
-            if(shot!=null) setImageBitmap(shot)
+            visibility=if(keptShot!=null) View.VISIBLE else View.GONE
+            if(keptShot!=null) setImageBitmap(keptShot)
         },FrameLayout.LayoutParams(-1,-1))
         // 带剧名时复用详情页那个块本身（同一份构造），尺寸/间距完全一致；
         // 换集那种不带剧名的仍用原来的小圈 + 一行小字。
@@ -5103,7 +5174,7 @@ class MainActivity: Activity() {
         overlay.addView(layer,FrameLayout.LayoutParams(-1,-1))
         freezeLayer=layer; freezeTip=label
         freezeShownAt=android.os.SystemClock.elapsedRealtime()
-        android.util.Log.w("HongguoTV","Freeze show tip=$tip shot=${shot!=null}")
+        android.util.Log.w("HongguoTV","Freeze show tip=$tip shot=${keptShot!=null} heading=${heading!=null}")
         // 兜底：片源彻底失败时错误面板会被这层盖住，15 秒必须自己撤。
         // 静默层（自动连播，提前 1.3 秒挂）万一没等到切换（用户暂停/关连播），3 秒就撤，别定格太久。
         freezeFade?.let { main.removeCallbacks(it) }
